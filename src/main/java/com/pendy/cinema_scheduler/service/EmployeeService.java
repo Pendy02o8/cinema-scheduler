@@ -3,6 +3,7 @@ package com.pendy.cinema_scheduler.service;
 import com.pendy.cinema_scheduler.dto.EmployeeRequest;
 import com.pendy.cinema_scheduler.dto.EmployeeSortOrderRequest;
 import com.pendy.cinema_scheduler.entity.Employee;
+import com.pendy.cinema_scheduler.exception.DataValidationException;
 import com.pendy.cinema_scheduler.repository.AvailabilityRepository;
 import com.pendy.cinema_scheduler.repository.EmployeeRepository;
 import com.pendy.cinema_scheduler.repository.MonthlyLeaveRepository;
@@ -31,9 +32,12 @@ public class EmployeeService {
     }
 
     public Employee createEmployee(EmployeeRequest request) {
+        String name = normalizeName(request.getName());
+        validateNoActiveEmployeeWithSameName(name, request.getIsActive(), null);
+
         Employee employee = new Employee();
 
-        employee.setName(request.getName());
+        employee.setName(name);
         employee.setJobTitle(request.getJobTitle());
         employee.setNote(request.getNote());
         employee.setIsActive(request.getIsActive());
@@ -58,8 +62,10 @@ public class EmployeeService {
 
     public Employee updateEmployee(Long id, EmployeeRequest request){
         Employee employee = getEmplyeeById(id);
+        String name = normalizeName(request.getName());
+        validateNoActiveEmployeeWithSameName(name, request.getIsActive(), id);
 
-        employee.setName(request.getName());
+        employee.setName(name);
         employee.setJobTitle(request.getJobTitle());
         employee.setNote(request.getNote());
         employee.setIsActive(request.getIsActive());
@@ -103,5 +109,23 @@ public class EmployeeService {
         }
 
         employeeRepository.delete(employee);
+    }
+
+    private String normalizeName(String name) {
+        return name == null ? null : name.trim();
+    }
+
+    private void validateNoActiveEmployeeWithSameName(String name, Boolean isActive, Long employeeId) {
+        if (!Boolean.TRUE.equals(isActive) || name == null || name.isBlank()) {
+            return;
+        }
+
+        boolean exists = employeeId == null
+                ? employeeRepository.existsByNameAndIsActiveTrue(name)
+                : employeeRepository.existsByNameAndIsActiveTrueAndIdNot(name, employeeId);
+
+        if (exists) {
+            throw new DataValidationException("已有同名的在職員工：" + name);
+        }
     }
 }

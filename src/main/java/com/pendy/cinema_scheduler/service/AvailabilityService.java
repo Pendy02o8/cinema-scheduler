@@ -2,6 +2,7 @@ package com.pendy.cinema_scheduler.service;
 
 import com.pendy.cinema_scheduler.dto.AvailabilityRequest;
 import com.pendy.cinema_scheduler.entity.Availability;
+import com.pendy.cinema_scheduler.exception.DataValidationException;
 import com.pendy.cinema_scheduler.repository.AvailabilityRepository;
 import com.pendy.cinema_scheduler.repository.EmployeeRepository;
 import com.pendy.cinema_scheduler.repository.WeeklyScheduleRepository;
@@ -21,8 +22,9 @@ import java.io.InputStream;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Optional;
+import java.util.Map;
 
 
 @Service
@@ -92,8 +94,10 @@ public class AvailabilityService {
                 .orElseThrow(() -> new RuntimeException("找不到週排 ID：" + weeklyScheduleId));
 
         availabilityRepository.deleteByWeeklySchedule_Id(weeklyScheduleId);
+        availabilityRepository.flush();
 
         List<Availability> availabilityList = new ArrayList<>();
+        Map<String, Integer> importedEmployeeRows = new HashMap<>();
 
         try (InputStream inputStream = file.getInputStream();
              Workbook workbook = WorkbookFactory.create(inputStream)) {
@@ -107,14 +111,31 @@ public class AvailabilityService {
                 String employeeName = getCellText(row.getCell(1));
                 if (employeeName == null || employeeName.isBlank()) continue;
 
-                Optional<Employee> employeeOptional = employeeRepository.findByName(employeeName.trim());
+                String trimmedEmployeeName = normalizeImportedName(employeeName);
+                if (trimmedEmployeeName.isBlank()) continue;
 
-                if (employeeOptional.isEmpty()) {
+                Integer previousRow = importedEmployeeRows.putIfAbsent(trimmedEmployeeName, rowIndex + 1);
+                if (previousRow != null) {
+                    throw new DataValidationException(
+                            "Excel 中員工「" + trimmedEmployeeName + "」出現多次，請確認假表內容"
+                                    + "（第 " + previousRow + " 列與第 " + (rowIndex + 1) + " 列）"
+                    );
+                }
+
+                List<Employee> employees = employeeRepository.findAllByNameAndIsActiveTrue(trimmedEmployeeName);
+
+                if (employees.isEmpty()) {
                     System.out.println("找不到員工，略過：" + employeeName);
                     continue;
                 }
 
-                Employee employee = employeeOptional.get();
+                if (employees.size() > 1) {
+                    throw new DataValidationException(
+                            "存在多筆同名的在職員工：" + trimmedEmployeeName + "，請先至員工管理確認資料"
+                    );
+                }
+
+                Employee employee = employees.get(0);
 
                 for (int colIndex = 2; colIndex <= 8; colIndex++) {
                     String text = getCellText(row.getCell(colIndex));
@@ -132,17 +153,31 @@ public class AvailabilityService {
                     availability.setDate(date);
                     availability.setNote(null);
 
-                    applyAvailabilityText(availability, text);
+                    try {
+                        applyAvailabilityText(availability, text);
+                    } catch (DataValidationException e) {
+                        throw new DataValidationException(
+                                buildImportCellError(rowIndex, trimmedEmployeeName, date, text, e.getMessage()),
+                                e
+                        );
+                    } catch (RuntimeException e) {
+                        throw new DataValidationException(
+                                buildImportCellError(rowIndex, trimmedEmployeeName, date, text, "格式錯誤"),
+                                e
+                        );
+                    }
 
                     availabilityList.add(availability);
                 }
             }
 
-            availabilityRepository.saveAll(availabilityList);
+            availabilityRepository.saveAllAndFlush(availabilityList);
             return availabilityList.size();
 
+        } catch (DataValidationException e) {
+            throw e;
         } catch (Exception e) {
-            throw new RuntimeException("匯入 Availability 失敗：" + e.getMessage(), e);
+            throw new DataValidationException("匯入工讀生假表失敗：" + e.getMessage(), e);
         }
     }
 
@@ -171,12 +206,12 @@ public class AvailabilityService {
             availability.setBoundaryTime(null);
             return;
         }
-        throw new RuntimeException("無法辨識可上班時段：" + text);
+        throw new DataValidationException("無法辨識可上班時段：" + text);
     }
 
     private LocalTime parseTime(String text) {
         if (text.length() != 4) {
-            throw new RuntimeException("時間格式錯誤：" + text);
+            throw new DataValidationException("時間格式錯誤：" + text);
         }
 
         int hour = Integer.parseInt(text.substring(0, 2));
@@ -198,5 +233,24 @@ public class AvailabilityService {
         }
 
         return cell.toString();
+    }
+
+    private String normalizeImportedName(String employeeName) {
+        return employeeName
+                .replace('\u3000', ' ')
+                .replace('\u00A0', ' ')
+                .strip();
+    }
+
+    private String buildImportCellError(
+            int rowIndex,
+            String employeeName,
+            LocalDate date,
+            String text,
+            String reason
+    ) {
+        return "第 " + (rowIndex + 1) + " 列、員工 " + employeeName
+                + "、日期 " + date
+                + "、內容「" + text + "」格式錯誤：" + reason;
     }
 }
